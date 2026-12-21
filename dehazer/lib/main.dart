@@ -1,26 +1,25 @@
-import 'dart:async';
-import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
-import 'package:http/http.dart' as http;
+import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
-
-// Alamat server (laptop yang menjalankan server.py). Bisa diubah dari menu (☰) di app.
-// - Wi-Fi sama : http://IP_LAPTOP:8000   (cek IP dengan `ipconfig`)
-// - Kabel USB  : http://127.0.0.1:8000   (jalankan `adb reverse tcp:8000 tcp:8000`)
-const defaultServerUrl = 'http://10.241.35.109:8000';
+import 'package:onnxruntime/onnxruntime.dart';
 
 const appTitle = 'AI Image Dehazing';
 const maxUploadMb = 10;
+const modelInputSize = 512; // sesuai ukuran export ONNX
 
 const bgColor = Color(0xFF0E1117);
-const borderColor = Color(0x40788CA0); // rgba(120,140,160,.25)
+const borderColor = Color(0x40788CA0);
 const accent = Color(0xFFFF4B4B);
 
-void main() => runApp(const DehazeApp());
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const DehazeApp());
+}
 
 class DehazeApp extends StatelessWidget {
   const DehazeApp({super.key});
@@ -40,8 +39,6 @@ class DehazeApp extends StatelessWidget {
     );
   }
 }
-
-// ---------------------------------------------------------------- model data
 
 class PickedImage {
   PickedImage(this.bytes, this.name, this.width, this.height);
@@ -77,8 +74,6 @@ class DehazeResult {
   final bool dimensionMismatch;
 }
 
-// ---------------------------------------------------------------------- page
-
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -87,22 +82,15 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  final _urlCtrl = TextEditingController(text: defaultServerUrl);
   final _picker = ImagePicker();
+  OrtSession? _session;
+  bool _modelReady = false;
+  String? _modelError;
 
-  String _modelName = 'Style Dehaze';
-
-  int _source = 0; // 0 = upload perangkat, 1 = Google Drive
   PickedImage? _input;
   String? _inputError;
   PickedImage? _reference;
   String? _refError;
-
-  List<String> _driveNames = [];
-  String? _driveSelected;
-  bool _driveLoading = false;
-  bool _driveLoaded = false;
-  String? _driveError;
 
   bool _running = false;
   DehazeResult? _result;
@@ -113,21 +101,27 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _checkServer(silent: true);
+    _initModel();
   }
 
   @override
   void dispose() {
-    _urlCtrl.dispose();
+    _session?.release();
+    OrtEnv.instance.release();
     super.dispose();
   }
 
-  // ------------------------------------------------------------------ helpers
-
-  Uri _uri(String path, [Map<String, String>? query]) {
-    var base = _urlCtrl.text.trim();
-    if (!base.startsWith('http')) base = 'http://$base';
-    return Uri.parse(base).replace(path: path, queryParameters: query);
+  Future<void> _initModel() async {
+    try {
+      OrtEnv.instance.init();
+      final sessionOptions = OrtSessionOptions();
+      final rawAssetFile = await rootBundle.load('lib/asset/aodnet.onnx');
+      final bytes = rawAssetFile.buffer.asUint8List();
+      _session = OrtSession.fromBuffer(bytes, sessionOptions);
+      if (mounted) setState(() => _modelReady = true);
+    } catch (e) {
+      if (mounted) setState(() => _modelError = 'Gagal memuat model lokal: $e');
+    }
   }
 
   void _snack(String msg) {
@@ -137,128 +131,116 @@ class _HomePageState extends State<HomePage> {
       ..showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  Future<PickedImage> _prepare(Uint8List bytes, String name,
-      {int minSide = 1}) async {
-    if (bytes.length > maxUploadMb * 1024 * 1024) {
-      throw 'Ukuran file melewati batas $maxUploadMb MB.';
-    }
-    int w, h;
-    try {
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      w = frame.image.width;
-      h = frame.image.height;
-      frame.image.dispose();
-    } catch (_) {
-      throw 'File tidak dapat dibaca sebagai gambar yang valid.';
-    }
-    if (w < minSide || h < minSide) {
-      throw 'Gambar terlalu kecil. Gunakan minimal $minSide × $minSide piksel.';
-    }
-    return PickedImage(bytes, name, w, h);
-  }
-
   String _kb(int bytes) => (bytes / 1024).toStringAsFixed(1);
-
-  // ------------------------------------------------------------------- server
-
-  Future<void> _checkServer({bool silent = false}) async {
-    try {
-      final res =
-          await http.get(_uri('/info')).timeout(const Duration(seconds: 8));
-      final model = jsonDecode(res.body)['model'].toString();
-      if (mounted) setState(() => _modelName = model);
-      if (!silent) _snack('Terhubung ke server.');
-    } catch (e) {
-      if (!silent) _snack('Tidak bisa terhubung ke server: $e');
-    }
-  }
-
-  // -------------------------------------------------------------------- input
 
   Future<void> _pick({required bool reference}) async {
     final x = await _picker.pickImage(source: ImageSource.gallery);
     if (x == null) return;
     final bytes = await x.readAsBytes();
-    try {
-      final p = await _prepare(bytes, x.name, minSide: reference ? 1 : 16);
+
+    if (bytes.length > maxUploadMb * 1024 * 1024) {
       setState(() {
         if (reference) {
-          _reference = p;
-          _refError = null;
-        } else {
-          _input = p;
-          _inputError = null;
-        }
-      });
-    } on String catch (msg) {
-      setState(() {
-        if (reference) {
-          _refError = msg;
+          _refError = 'Ukuran file melewati batas $maxUploadMb MB.';
           _reference = null;
         } else {
-          _inputError = msg;
+          _inputError = 'Ukuran file melewati batas $maxUploadMb MB.';
           _input = null;
         }
       });
+      return;
     }
-  }
 
-  Future<void> _loadDrive() async {
-    setState(() {
-      _driveLoading = true;
-      _driveError = null;
-    });
-    try {
-      final res =
-          await http.get(_uri('/drive')).timeout(const Duration(minutes: 3));
-      if (res.statusCode != 200) throw 'HTTP ${res.statusCode}';
-      final list = (jsonDecode(res.body) as List).cast<String>();
+    final decoded = img.decodeImage(bytes);
+    if (decoded == null) {
       setState(() {
-        _driveNames = list;
-        _driveLoaded = true;
-      });
-      if (list.isNotEmpty) await _selectDrive(list.first);
-    } catch (e) {
-      setState(() => _driveError = 'Gagal mengambil gambar dari Drive: $e');
-    } finally {
-      if (mounted) setState(() => _driveLoading = false);
-    }
-  }
-
-  Future<void> _selectDrive(String name) async {
-    setState(() {
-      _driveSelected = name;
-      _driveLoading = true;
-    });
-    try {
-      final res = await http.get(_uri('/drive/file', {'name': name}));
-      if (res.statusCode != 200) throw 'HTTP ${res.statusCode}';
-      final p = await _prepare(res.bodyBytes, name, minSide: 16);
-      setState(() {
-        _input = p;
-        _inputError = null;
-      });
-    } on String catch (msg) {
-      setState(() => _inputError = msg);
-    } catch (e) {
-      setState(() => _driveError = 'Gagal mengambil gambar dari Drive: $e');
-    } finally {
-      if (mounted) setState(() => _driveLoading = false);
-    }
-  }
-
-  // ---------------------------------------------------------------------- run
-
-  Future<void> _run() async {
-    final input = _input;
-    if (input == null) {
-      setState(() {
-        _runWarning = 'Unggah gambar yang valid terlebih dahulu.';
-        _runTitle = null;
+        if (reference) {
+          _refError = 'File tidak dapat dibaca sebagai gambar.';
+          _reference = null;
+        } else {
+          _inputError = 'File tidak dapat dibaca sebagai gambar.';
+          _input = null;
+        }
       });
       return;
     }
+
+    final p = PickedImage(bytes, x.name, decoded.width, decoded.height);
+    setState(() {
+      if (reference) {
+        _reference = p;
+        _refError = null;
+      } else {
+        _input = p;
+        _inputError = null;
+      }
+    });
+  }
+
+  // Konversi gambar ke Float32List [1, 3, H, W] (NCHW, nilai 0..1)
+  Float32List _imageToTensor(img.Image image) {
+    final floatList = Float32List(1 * 3 * image.height * image.width);
+    final planeSize = image.height * image.width;
+    for (int y = 0; y < image.height; y++) {
+      for (int x = 0; x < image.width; x++) {
+        final pixel = image.getPixel(x, y);
+        final idx = y * image.width + x;
+        floatList[idx] = pixel.r / 255.0; // R
+        floatList[planeSize + idx] = pixel.g / 255.0; // G
+        floatList[2 * planeSize + idx] = pixel.b / 255.0; // B
+      }
+    }
+    return floatList;
+  }
+
+  // Konversi output tensor [1, 3, H, W] kembali ke img.Image
+  img.Image _tensorToImage(List<double> data, int w, int h) {
+    final out = img.Image(width: w, height: h);
+    final planeSize = w * h;
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        final idx = y * w + x;
+        final r = (data[idx].clamp(0.0, 1.0) * 255).round();
+        final g = (data[planeSize + idx].clamp(0.0, 1.0) * 255).round();
+        final b = (data[2 * planeSize + idx].clamp(0.0, 1.0) * 255).round();
+        out.setPixelRgb(x, y, r, g, b);
+      }
+    }
+    return out;
+  }
+
+  double _calcPsnr(img.Image a, img.Image b) {
+    double mse = 0;
+    final n = a.width * a.height * 3;
+    for (int y = 0; y < a.height; y++) {
+      for (int x = 0; x < a.width; x++) {
+        final pa = a.getPixel(x, y);
+        final pb = b.getPixel(x, y);
+        mse += math.pow(pa.r - pb.r, 2) +
+            math.pow(pa.g - pb.g, 2) +
+            math.pow(pa.b - pb.b, 2);
+      }
+    }
+    mse /= n;
+    if (mse == 0) return 100.0;
+    return 10 * (math.log(255 * 255 / mse) / math.ln10);
+  }
+
+  Future<void> _run() async {
+    final input = _input;
+    final session = _session;
+    if (input == null) {
+      setState(() => _runWarning = 'Unggah gambar yang valid terlebih dahulu.');
+      return;
+    }
+    if (session == null || !_modelReady) {
+      setState(() {
+        _runTitle = 'Model belum siap.';
+        _runDetail = _modelError ?? 'Sedang memuat model lokal...';
+      });
+      return;
+    }
+
     setState(() {
       _running = true;
       _result = null;
@@ -269,52 +251,74 @@ class _HomePageState extends State<HomePage> {
 
     final sw = Stopwatch()..start();
     try {
-      final req = http.MultipartRequest('POST', _uri('/dehaze'));
-      req.files.add(http.MultipartFile.fromBytes('image', input.bytes,
-          filename: input.name));
-      final ref = _reference;
-      if (ref != null) {
-        req.files.add(http.MultipartFile.fromBytes('reference', ref.bytes,
-            filename: ref.name));
+      final decoded = img.decodeImage(input.bytes)!;
+      final resized = img.copyResize(
+        decoded,
+        width: modelInputSize,
+        height: modelInputSize,
+      );
+
+      final tensorData = _imageToTensor(resized);
+      final inputOrt = OrtValueTensor.createTensorWithDataList(
+        tensorData,
+        [1, 3, modelInputSize, modelInputSize],
+      );
+      final runOptions = OrtRunOptions();
+      final outputs = session.run(runOptions, {'input': inputOrt});
+      inputOrt.release();
+      runOptions.release();
+
+      final rawOut = (outputs.first?.value as List)
+          .expand((c) => c as List)
+          .expand((r) => r as List)
+          .expand((v) => v as List)
+          .map((e) => (e as num).toDouble())
+          .toList();
+
+      for (final o in outputs) {
+        o?.release();
       }
-      final streamed = await req.send().timeout(const Duration(minutes: 5));
-      final res = await http.Response.fromStream(streamed);
+
+      final outResized = _tensorToImage(rawOut, modelInputSize, modelInputSize);
+      final finalImg = img.copyResize(
+        outResized,
+        width: decoded.width,
+        height: decoded.height,
+      );
+      final outBytes = Uint8List.fromList(img.encodePng(finalImg));
       sw.stop();
 
-      if (res.statusCode != 200) {
-        var detail = res.body;
-        try {
-          detail = jsonDecode(res.body)['detail'].toString();
-        } catch (_) {}
-        setState(() {
-          _runTitle = res.statusCode == 502
-              ? 'Model Style Dehaze gagal memproses gambar.'
-              : 'Pemrosesan gagal.';
-          _runDetail = detail;
-        });
-        return;
+      double? psnrVal;
+      bool mismatch = false;
+      if (_reference != null) {
+        final refImg = img.decodeImage(_reference!.bytes);
+        if (refImg != null &&
+            refImg.width == finalImg.width &&
+            refImg.height == finalImg.height) {
+          psnrVal = _calcPsnr(finalImg, refImg);
+        } else {
+          mismatch = true;
+        }
       }
 
-      final out = await _prepare(res.bodyBytes, 'result.png');
-      final h = res.headers;
       setState(() {
         _result = DehazeResult(
-          bytes: res.bodyBytes,
+          bytes: outBytes,
           inputBytes: input.bytes,
           elapsed: sw.elapsedMilliseconds / 1000,
-          width: int.tryParse(h['x-out-w'] ?? '') ?? out.width,
-          height: int.tryParse(h['x-out-h'] ?? '') ?? out.height,
+          width: finalImg.width,
+          height: finalImg.height,
           inputSize: input.size,
-          hadReference: ref != null,
-          psnr: double.tryParse(h['x-psnr'] ?? ''),
-          ssim: double.tryParse(h['x-ssim'] ?? ''),
-          dimensionMismatch: h['x-metrics-warning'] != null,
+          hadReference: _reference != null,
+          psnr: psnrVal,
+          ssim: null,
+          dimensionMismatch: mismatch,
         );
       });
     } catch (e) {
       setState(() {
-        _runTitle = 'Pemrosesan gagal.';
-        _runDetail = '${e.runtimeType}: $e';
+        _runTitle = 'Pemrosesan lokal gagal.';
+        _runDetail = e.toString();
       });
     } finally {
       if (mounted) setState(() => _running = false);
@@ -332,13 +336,10 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  // ----------------------------------------------------------------------- UI
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(backgroundColor: Colors.transparent, elevation: 0),
-      drawer: _buildDrawer(),
       body: SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 0, 20, 48),
@@ -370,64 +371,10 @@ class _HomePageState extends State<HomePage> {
                       ],
                     );
                   }),
-                  const Divider(height: 48),
-                  const Text(
-                    'Catatan: demo model eksternal memiliki fokus pada citra satelit. '
-                    'Hasil untuk foto umum bisa bervariasi. Belum ada benchmark '
-                    'SOTS/O-HAZE/NH-HAZE/Dense-HAZE yang dijalankan oleh aplikasi ini.',
-                    style: TextStyle(fontSize: 12, color: Colors.white60),
-                  ),
                 ],
               ),
             ),
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDrawer() {
-    return Drawer(
-      backgroundColor: const Color(0xFF1A1C24),
-      child: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            _h('Model Dehazing', size: 20),
-            const SizedBox(height: 8),
-            Text(_modelName),
-            const SizedBox(height: 6),
-            const Text(
-              'Inference dilakukan menggunakan checkpoint lokal pada '
-              'perangkat yang menjalankan aplikasi.',
-              style: TextStyle(fontSize: 12, color: Colors.white60),
-            ),
-            const Divider(height: 36),
-            _h('Privasi', size: 20),
-            const SizedBox(height: 8),
-            const Text(
-              'Gambar diproses secara lokal oleh aplikasi. Pastikan deployment '
-              'tidak meneruskan gambar ke layanan eksternal.',
-            ),
-            const Divider(height: 36),
-            _h('Server', size: 20),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _urlCtrl,
-              keyboardType: TextInputType.url,
-              decoration: const InputDecoration(
-                labelText: 'Alamat server',
-                hintText: 'http://192.168.1.10:8000',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 10),
-            OutlinedButton.icon(
-              onPressed: () => _checkServer(),
-              icon: const Icon(Icons.wifi_tethering),
-              label: const Text('Tes koneksi'),
-            ),
-          ],
         ),
       ),
     );
@@ -446,19 +393,19 @@ class _HomePageState extends State<HomePage> {
         border: Border.all(color: borderColor),
         borderRadius: BorderRadius.circular(20),
       ),
-      child: const Column(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'PUSAT AI ITB · PROTOTYPE',
-            style: TextStyle(
+            _modelReady ? 'OFFLINE · ON-DEVICE READY' : 'MEMUAT MODEL LOKAL...',
+            style: const TextStyle(
                 fontSize: 13, letterSpacing: 1.1, color: Colors.white60),
           ),
-          SizedBox(height: 6),
-          Text('AI Image Dehazer',
+          const SizedBox(height: 6),
+          const Text('AI Image Dehazer',
               style: TextStyle(fontSize: 32, fontWeight: FontWeight.w700)),
-          SizedBox(height: 4),
-          Text('Reduce Haziness in An Image.',
+          const SizedBox(height: 4),
+          const Text('Standalone · Tanpa Server.',
               style: TextStyle(color: Colors.white70)),
         ],
       ),
@@ -468,8 +415,6 @@ class _HomePageState extends State<HomePage> {
   Widget _h(String text, {double size = 22}) => Text(text,
       style: TextStyle(fontSize: size, fontWeight: FontWeight.w600));
 
-  // ----------------------------------------------------------- left: input
-
   Widget _leftPanel() {
     final input = _input;
     return Column(
@@ -477,31 +422,11 @@ class _HomePageState extends State<HomePage> {
       children: [
         _h('1 · Input gambar'),
         const SizedBox(height: 12),
-        SizedBox(
-          width: double.infinity,
-          child: SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 0, label: Text('Upload perangkat')),
-              ButtonSegment(value: 1, label: Text('Google Drive')),
-            ],
-            selected: {_source},
-            onSelectionChanged: (s) {
-              setState(() => _source = s.first);
-              if (_source == 1 && !_driveLoaded && !_driveLoading) {
-                _loadDrive();
-              }
-            },
-          ),
+        OutlinedButton.icon(
+          onPressed: () => _pick(reference: false),
+          icon: const Icon(Icons.upload_file),
+          label: const Text('Pilih gambar (maks. 10 MB)'),
         ),
-        const SizedBox(height: 12),
-        if (_source == 0)
-          OutlinedButton.icon(
-            onPressed: () => _pick(reference: false),
-            icon: const Icon(Icons.upload_file),
-            label: const Text('Pilih gambar (maks. 10 MB)'),
-          )
-        else
-          _drivePicker(),
         const SizedBox(height: 12),
         if (_inputError != null) _Notice(_inputError!, kind: 'error'),
         if (input != null) ...[
@@ -510,21 +435,12 @@ class _HomePageState extends State<HomePage> {
             child: Image.memory(input.bytes, fit: BoxFit.contain),
           ),
           const SizedBox(height: 6),
-          const Text('Gambar input',
-              style: TextStyle(fontSize: 12, color: Colors.white60)),
           Text('${input.width} × ${input.height} px · ${_kb(input.size)} KB',
               style: const TextStyle(fontSize: 12, color: Colors.white60)),
         ] else if (_inputError == null)
           const _Notice('Unggah gambar untuk memulai.'),
         const SizedBox(height: 20),
-        const Text(
-          'Ground-truth/reference (opsional; wajib pasangan yang benar-benar cocok)',
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          'Metrik hanya dihitung untuk reference yang valid dan sejajar dimensinya.',
-          style: TextStyle(fontSize: 12, color: Colors.white60),
-        ),
+        const Text('Ground-truth/reference (opsional untuk PSNR)'),
         const SizedBox(height: 8),
         Row(
           children: [
@@ -566,63 +482,12 @@ class _HomePageState extends State<HomePage> {
                   borderRadius: BorderRadius.circular(12)),
             ),
             onPressed: _running ? null : _run,
-            child: const Text('Jalankan dehazing'),
+            child: const Text('Jalankan dehazing (Lokal)'),
           ),
         ),
       ],
     );
   }
-
-  Widget _drivePicker() {
-    if (_driveLoading && _driveNames.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 8),
-        child: Row(children: [
-          SizedBox(
-              width: 18,
-              height: 18,
-              child: CircularProgressIndicator(strokeWidth: 2)),
-          SizedBox(width: 12),
-          Text('Mengambil daftar gambar dari Drive...'),
-        ]),
-      );
-    }
-    if (_driveError != null) {
-      return Column(children: [
-        _Notice(_driveError!, kind: 'error'),
-        const SizedBox(height: 8),
-        OutlinedButton(onPressed: _loadDrive, child: const Text('Coba lagi')),
-      ]);
-    }
-    if (_driveLoaded && _driveNames.isEmpty) {
-      return const _Notice(
-        'Gambar tidak ditemukan. Pastikan folder Drive bisa diakses dan berisi gambar.',
-        kind: 'warning',
-      );
-    }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      decoration: BoxDecoration(
-        border: Border.all(color: borderColor),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: DropdownButton<String>(
-        isExpanded: true,
-        underline: const SizedBox.shrink(),
-        hint: const Text('Pilih gambar dari Drive'),
-        value: _driveSelected,
-        items: _driveNames
-            .map((n) => DropdownMenuItem(
-                value: n, child: Text(n, overflow: TextOverflow.ellipsis)))
-            .toList(),
-        onChanged: (v) {
-          if (v != null) _selectDrive(v);
-        },
-      ),
-    );
-  }
-
-  // ---------------------------------------------------------- right: hasil
 
   Widget _rightPanel() {
     final r = _result;
@@ -640,8 +505,7 @@ class _HomePageState extends State<HomePage> {
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2)),
               SizedBox(width: 12),
-              Expanded(
-                  child: Text('Memproses gambar dengan model Style Dehaze...')),
+              Expanded(child: Text('Memproses gambar di perangkat...')),
             ]),
           ),
         if (_runWarning != null) _Notice(_runWarning!, kind: 'warning'),
@@ -657,8 +521,7 @@ class _HomePageState extends State<HomePage> {
         if (r != null)
           ..._resultWidgets(r)
         else if (!_running && _runTitle == null && _runWarning == null)
-          const _Notice(
-              'Hasil akan muncul setelah API model berhasil memproses gambar.'),
+          const _Notice('Hasil akan muncul setelah model lokal selesai memproses.'),
       ],
     );
   }
@@ -670,7 +533,7 @@ class _HomePageState extends State<HomePage> {
         children: [
           Expanded(child: _labeled(r.inputBytes, 'Before')),
           const SizedBox(width: 8),
-          Expanded(child: _labeled(r.bytes, 'After · hasil API model')),
+          Expanded(child: _labeled(r.bytes, 'After · hasil lokal')),
         ],
       ),
       const SizedBox(height: 12),
@@ -693,27 +556,15 @@ class _HomePageState extends State<HomePage> {
         _Metric('Dimensi output', '${r.width} × ${r.height} px'),
         _Metric('Ukuran input', '${_kb(r.inputSize)} KB'),
       ]),
-      const SizedBox(height: 8),
-      const Text(
-        'Waktu yang ditampilkan mencakup pengiriman gambar, antrean/komputasi '
-        'server, dan pengambilan hasil—bukan murni waktu inferensi GPU.',
-        style: TextStyle(fontSize: 12, color: Colors.white60),
-      ),
       const SizedBox(height: 12),
-      if (r.psnr != null && r.ssim != null)
+      if (r.psnr != null)
         _metricRow([
           _Metric('PSNR', '${r.psnr!.toStringAsFixed(2)} dB'),
-          _Metric('SSIM', r.ssim!.toStringAsFixed(4)),
         ])
       else if (r.hadReference && r.dimensionMismatch)
         const _Notice(
-          'PSNR/SSIM tidak dihitung karena dimensi reference berbeda dari output.',
+          'PSNR tidak dihitung karena dimensi reference berbeda dari output.',
           kind: 'warning',
-        )
-      else if (!r.hadReference)
-        const Text(
-          'PSNR/SSIM tidak ditampilkan karena ground-truth/reference belum diberikan.',
-          style: TextStyle(fontSize: 12, color: Colors.white60),
         ),
     ];
   }
@@ -742,8 +593,6 @@ class _HomePageState extends State<HomePage> {
     return Row(crossAxisAlignment: CrossAxisAlignment.start, children: children);
   }
 }
-
-// ------------------------------------------------------------------- widgets
 
 class _Metric extends StatelessWidget {
   const _Metric(this.label, this.value);
@@ -776,7 +625,7 @@ class _Metric extends StatelessWidget {
 class _Notice extends StatelessWidget {
   const _Notice(this.text, {this.kind = 'info'});
   final String text;
-  final String kind; // info | warning | error
+  final String kind;
 
   @override
   Widget build(BuildContext context) {
